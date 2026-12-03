@@ -93,10 +93,16 @@ impl InputReplay {
         Ok(r)
     }
 
-    /// Try JSON first, fall back to text. Lets `corpus/replays/` mix both.
+    /// Load either JSON or text. JSON-looking input must parse as JSON so a
+    /// malformed replay cannot silently become an empty text replay.
     pub fn from_file(path: &Path) -> Result<Self, std::io::Error> {
         let s = std::fs::read_to_string(path)?;
-        Ok(Self::from_json(&s).unwrap_or_else(|_| Self::from_text(&s)))
+        let first = s.trim_start().chars().next();
+        match first {
+            Some('{' | '[') => Self::from_json(&s)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            _ => Ok(Self::from_text(&s)),
+        }
     }
 }
 
@@ -127,5 +133,40 @@ mod tests {
         let s = serde_json::to_string(&r).unwrap();
         let r2 = InputReplay::from_json(&s).unwrap();
         assert_eq!(r2.keys_at(15), 1);
+    }
+
+    fn write_temp_replay(name: &str, contents: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "gba-eval-replay-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn file_parses_json() {
+        let path = write_temp_replay("valid.json", r#"{"events":[[47,1],[50,0]]}"#);
+        let replay = InputReplay::from_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(replay.keys_at(47), 1);
+        assert_eq!(replay.keys_at(50), 0);
+    }
+
+    #[test]
+    fn file_parses_plain_text() {
+        let path = write_temp_replay("valid.txt", "47 001\n50 000\n");
+        let replay = InputReplay::from_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(replay.keys_at(47), 1);
+        assert_eq!(replay.keys_at(50), 0);
+    }
+
+    #[test]
+    fn malformed_json_is_not_treated_as_plain_text() {
+        let path = write_temp_replay("malformed.json", r#"{"events":[[47,1],"#);
+        let error = InputReplay::from_file(&path).unwrap_err();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 }
