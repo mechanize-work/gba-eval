@@ -88,4 +88,4 @@ This repository is multi-licensed.
 Refer to [`LEGAL.md`](LEGAL.md) for more details.
 
 For copyright, trademark, content-removal, or DMCA matters, contact
-**stephen@mechanize.work** — see [`CONTACT.md`](CONTACT.md).
+**contact@mechanize.work** — see [`CONTACT.md`](CONTACT.md).

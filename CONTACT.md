@@ -3,7 +3,7 @@
 For all legal inquiries regarding this repository — including copyright,
 trademark, licensing, content removal, and DMCA notices — please email:
 
-> **stephen@mechanize.work**
+> **contact@mechanize.work**
 
 We commit to acknowledging every legitimate legal request within
 **5 business days** and to responding substantively within
