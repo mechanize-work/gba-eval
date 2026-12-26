@@ -155,6 +155,6 @@ MIT-licensed original work.)
 ## 8. Contact
 
 Inquiries regarding licensing, copyright, trademark, content removal,
-or DMCA matters: **stephen@mechanize.work**. See
+or DMCA matters: **contact@mechanize.work**. See
 [`CONTACT.md`](CONTACT.md) for required notice elements, counter-notice
 procedure, and our response-time commitment.
