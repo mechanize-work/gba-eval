@@ -78,6 +78,21 @@ pub const LOGMEL_NULL_RMS: f64 = 2.0;
 
 /// RMS of an interleaved i16 stereo buffer (left channel only).
 pub fn rms_stereo_left(buf: &[i16]) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::audio_simd::has_avx512() {
+            // SAFETY: AVX-512F+DQ+VL runtime-checked above.
+            return unsafe { crate::audio_simd::rms_stereo_left_avx512(buf) };
+        }
+        if crate::audio_simd::has_avx2() {
+            // SAFETY: AVX2 runtime-checked above.
+            return unsafe { crate::audio_simd::rms_stereo_left_avx2(buf) };
+        }
+    }
+    rms_stereo_left_scalar(buf)
+}
+
+fn rms_stereo_left_scalar(buf: &[i16]) -> f64 {
     if buf.len() < 2 {
         return 0.0;
     }
@@ -230,6 +245,21 @@ fn compute_logmel_from_fft_buf(
 
     let mut power = [0.0f64; LOGMEL_FFT_SIZE / 2 + 1];
     let n_power = ctx.n_power_bins;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::audio_simd::has_avx512() {
+            // SAFETY: AVX-512F+DQ+VL runtime-checked above.
+            unsafe { crate::audio_simd::power_spectrum_avx512(fft_buf, n_power, &mut power) };
+        } else if crate::audio_simd::has_avx2() {
+            // SAFETY: AVX2 runtime-checked above.
+            unsafe { crate::audio_simd::power_spectrum_avx2(fft_buf, n_power, &mut power) };
+        } else {
+            for k in 0..n_power {
+                power[k] = fft_buf[k].norm_sqr();
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     for k in 0..n_power {
         power[k] = fft_buf[k].norm_sqr();
     }
@@ -287,24 +317,161 @@ pub fn log_mel_spectrogram(
     let mut fft_scratch =
         vec![Complex { re: 0.0, im: 0.0 }; ctx.fft.get_inplace_scratch_len()];
 
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = crate::audio_simd::has_avx512();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = !use_avx512 && crate::audio_simd::has_avx2();
+
     for f in 0..n_frames {
         let start = f * hop;
-        let mut sum_sq = 0.0f64;
-        for i in 0..win {
-            let s = stereo_i16[2 * (start + i)] as f64;
-            sum_sq += s * s;
-            fft_buf[i] = Complex {
-                re: s * ctx.window[i],
-                im: 0.0,
-            };
-        }
-        let rms = (sum_sq / win as f64).sqrt();
+        let rms = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_avx512 {
+                    // SAFETY: AVX-512F+DQ+VL checked above; `start + win <= n_left`.
+                    unsafe {
+                        crate::audio_simd::rms_and_window_avx512(
+                            stereo_i16,
+                            start,
+                            &ctx.window,
+                            &mut fft_buf,
+                        )
+                    }
+                } else if use_avx2 {
+                    // SAFETY: AVX2 checked above; `start + win <= n_left`.
+                    unsafe {
+                        crate::audio_simd::rms_and_window_avx2(
+                            stereo_i16,
+                            start,
+                            &ctx.window,
+                            &mut fft_buf,
+                        )
+                    }
+                } else {
+                    let mut sum_sq = 0.0f64;
+                    for i in 0..win {
+                        let s = stereo_i16[2 * (start + i)] as f64;
+                        sum_sq += s * s;
+                        fft_buf[i] = Complex { re: s * ctx.window[i], im: 0.0 };
+                    }
+                    (sum_sq / win as f64).sqrt()
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut sum_sq = 0.0f64;
+                for i in 0..win {
+                    let s = stereo_i16[2 * (start + i)] as f64;
+                    sum_sq += s * s;
+                    fft_buf[i] = Complex { re: s * ctx.window[i], im: 0.0 };
+                }
+                (sum_sq / win as f64).sqrt()
+            }
+        };
         flags.push(FrameFlags {
             silent: rms < LOGMEL_SILENCE_RMS,
             null: rms < LOGMEL_NULL_RMS,
         });
         spec.push(compute_logmel_from_fft_buf(ctx, &mut fft_buf, &mut fft_scratch));
     }
+    (spec, flags)
+}
+
+/// Multi-threaded `log_mel_spectrogram` across `threads` worker threads using
+/// `std::thread::scope` (zero external dependencies, `0 ULP` bit-exact to
+/// [`log_mel_spectrogram`]).
+pub fn log_mel_spectrogram_parallel(
+    ctx: &LogMelContext,
+    stereo_i16: &[i16],
+    threads: usize,
+) -> (Vec<LogMelFrame>, Vec<FrameFlags>) {
+    let n_left = stereo_i16.len().div_ceil(2);
+    let hop = ctx.hop;
+    let win = LOGMEL_FFT_SIZE;
+    if n_left < win {
+        return (Vec::new(), Vec::new());
+    }
+    let n_frames = 1 + (n_left - win) / hop;
+    let nt = threads.clamp(1, n_frames);
+    if nt == 1 {
+        return log_mel_spectrogram(ctx, stereo_i16);
+    }
+
+    let chunk = n_frames.div_ceil(nt);
+    let mut spec = vec![[0.0f64; LOGMEL_N_MEL]; n_frames];
+    let mut flags = vec![FrameFlags { silent: true, null: true }; n_frames];
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx512 = crate::audio_simd::has_avx512();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = !use_avx512 && crate::audio_simd::has_avx2();
+
+    std::thread::scope(|s| {
+        for (tid, (spec_chunk, flags_chunk)) in
+            spec.chunks_mut(chunk).zip(flags.chunks_mut(chunk)).enumerate()
+        {
+            let f_start = tid * chunk;
+            s.spawn(move || {
+                let mut fft_buf = [Complex { re: 0.0, im: 0.0 }; LOGMEL_FFT_SIZE];
+                let mut fft_scratch =
+                    vec![Complex { re: 0.0, im: 0.0 }; ctx.fft.get_inplace_scratch_len()];
+                for (offset, (s_slot, fl_slot)) in
+                    spec_chunk.iter_mut().zip(flags_chunk.iter_mut()).enumerate()
+                {
+                    let start = (f_start + offset) * hop;
+                    let rms = {
+                        #[cfg(target_arch = "x86_64")]
+                        {
+                            if use_avx512 {
+                                // SAFETY: AVX-512F+DQ+VL checked above; `start + win <= n_left`.
+                                unsafe {
+                                    crate::audio_simd::rms_and_window_avx512(
+                                        stereo_i16,
+                                        start,
+                                        &ctx.window,
+                                        &mut fft_buf,
+                                    )
+                                }
+                            } else if use_avx2 {
+                                // SAFETY: AVX2 checked above; `start + win <= n_left`.
+                                unsafe {
+                                    crate::audio_simd::rms_and_window_avx2(
+                                        stereo_i16,
+                                        start,
+                                        &ctx.window,
+                                        &mut fft_buf,
+                                    )
+                                }
+                            } else {
+                                let mut sum_sq = 0.0f64;
+                                for i in 0..win {
+                                    let sample = stereo_i16[2 * (start + i)] as f64;
+                                    sum_sq += sample * sample;
+                                    fft_buf[i] = Complex { re: sample * ctx.window[i], im: 0.0 };
+                                }
+                                (sum_sq / win as f64).sqrt()
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        {
+                            let mut sum_sq = 0.0f64;
+                            for i in 0..win {
+                                let sample = stereo_i16[2 * (start + i)] as f64;
+                                sum_sq += sample * sample;
+                                fft_buf[i] = Complex { re: sample * ctx.window[i], im: 0.0 };
+                            }
+                            (sum_sq / win as f64).sqrt()
+                        }
+                    };
+                    *fl_slot = FrameFlags {
+                        silent: rms < LOGMEL_SILENCE_RMS,
+                        null: rms < LOGMEL_NULL_RMS,
+                    };
+                    *s_slot = compute_logmel_from_fft_buf(ctx, &mut fft_buf, &mut fft_scratch);
+                }
+            });
+        }
+    });
     (spec, flags)
 }
 
@@ -699,5 +866,40 @@ mod tests {
         // Null candidate vs loud reference takes the hard-0 path.
         let s_null = score_logmel_detailed_with_ref(&ctx, &ref_spec, &ref_flags, &silent, tau).unwrap();
         assert_eq!(s_null.mean, 0.0);
+
+        // Multi-threaded log_mel_spectrogram_parallel matches single-threaded bit-exact.
+        let (par_spec, par_flags) = log_mel_spectrogram_parallel(&ctx, &loud, 4);
+        assert_eq!(ref_spec.len(), par_spec.len());
+        for (a, b) in ref_spec.iter().zip(par_spec.iter()) {
+            for m in 0..LOGMEL_N_MEL {
+                assert_eq!(a[m].to_bits(), b[m].to_bits());
+            }
+        }
+        for (a, b) in ref_flags.iter().zip(par_flags.iter()) {
+            assert_eq!(a.silent, b.silent);
+            assert_eq!(a.null, b.null);
+        }
+
+        // Cross-backend SIMD RMS parity including extreme i16::MIN and odd lengths.
+        let extreme_odd: Vec<i16> = (0..4097)
+            .map(|i| if i % 4 == 0 { i16::MIN } else { i16::MAX })
+            .collect();
+        let sc_rms = rms_stereo_left_scalar(&extreme_odd);
+        assert_eq!(rms_stereo_left(&extreme_odd).to_bits(), sc_rms.to_bits());
+        #[cfg(target_arch = "x86_64")]
+        {
+            if crate::audio_simd::has_avx2() {
+                assert_eq!(
+                    unsafe { crate::audio_simd::rms_stereo_left_avx2(&extreme_odd) }.to_bits(),
+                    sc_rms.to_bits()
+                );
+            }
+            if crate::audio_simd::has_avx512() {
+                assert_eq!(
+                    unsafe { crate::audio_simd::rms_stereo_left_avx512(&extreme_odd) }.to_bits(),
+                    sc_rms.to_bits()
+                );
+            }
+        }
     }
 }
