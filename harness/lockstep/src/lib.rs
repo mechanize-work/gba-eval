@@ -304,12 +304,16 @@ pub fn lockstep(
 
     // Audio scoring: per-frame log-mel L1 → sigmoid with τ = p90 of
     // the reference's own adjacent-frame diffs (silent pairs excluded).
-    // Mirrors the video scorer — see `audio::score_logmel_detailed`.
-    r.audio_diff_threshold = audio::derive_threshold(&ref_audio, audio_rate) as f32;
-    if let Some(s) = audio::score_logmel_detailed(
-        &ref_audio,
+    // Build the FFT/mel context and reference spectrogram once and reuse
+    // them for both τ derivation and candidate scoring.
+    let audio_ctx = audio::LogMelContext::new(audio_rate);
+    let (ref_spec, ref_flags) = audio::log_mel_spectrogram(&audio_ctx, &ref_audio);
+    r.audio_diff_threshold = audio::audio_threshold(&ref_spec, &ref_flags) as f32;
+    if let Some(s) = audio::score_logmel_detailed_with_ref(
+        &audio_ctx,
+        &ref_spec,
+        &ref_flags,
         &cand_audio,
-        audio_rate,
         r.audio_diff_threshold as f64,
     ) {
         r.audio_score = Some(s.mean);
@@ -370,4 +374,64 @@ pub struct LockstepOutput {
     pub ref_audio: Vec<i16>,
     pub cand_audio: Vec<i16>,
     pub audio_rate: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRef {
+        fb: [u32; GBA_PIXELS],
+        frame: u32,
+        freq_mul: f64,
+    }
+
+    impl MockRef {
+        fn new(freq_mul: f64) -> Self {
+            Self { fb: [0; GBA_PIXELS], frame: 0, freq_mul }
+        }
+    }
+
+    impl Reference for MockRef {
+        fn name(&self) -> &str { "mock" }
+        fn run_frame(&mut self) {
+            self.frame += 1;
+            let fill = ((self.frame * 17) & 0xF8) | (((self.frame * 9) & 0xF8) << 8);
+            self.fb.fill(fill);
+            self.fb[0] = 0x00FF_FFFF;
+        }
+        fn set_keys(&mut self, _keys: u16) {}
+        fn framebuffer(&self) -> &[u32; GBA_PIXELS] { &self.fb }
+        fn drain_audio(&mut self) -> Vec<i16> {
+            let pairs = 546usize;
+            let mut out = Vec::with_capacity(pairs * 2);
+            let base = (self.frame as usize) * pairs;
+            for i in 0..pairs {
+                let t = (base + i) as f64 / 32768.0;
+                let v = ((2.0 * std::f64::consts::PI * 440.0 * self.freq_mul * t).sin() * 10000.0) as i16;
+                out.push(v);
+                out.push(v);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn lockstep_shared_audio_matches_standalone_scoring() {
+        let mut r = MockRef::new(1.0);
+        let mut c = MockRef::new(1.02);
+        let replay = InputReplay::new();
+        let out = lockstep(&mut r, &mut c, 10, &replay, None);
+        let tau = audio::derive_threshold(&out.ref_audio, out.audio_rate) as f32;
+        assert_eq!(out.result.audio_diff_threshold.to_bits(), tau.to_bits());
+        let detailed = audio::score_logmel_detailed(
+            &out.ref_audio,
+            &out.cand_audio,
+            out.audio_rate,
+            tau as f64,
+        )
+        .unwrap();
+        assert_eq!(out.result.audio_score.unwrap().to_bits(), detailed.mean.to_bits());
+        assert_eq!(out.result.audio_frame_scores.len(), detailed.per_frame.len());
+    }
 }

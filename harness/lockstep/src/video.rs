@@ -26,73 +26,121 @@ pub const GMSD_T: f32 = 170.0;
 /// own "double the top bits into the bottom bits" rule that real
 /// hardware and most reference docs assume.
 #[inline]
-fn expand5(c5: u8) -> u8 {
+const fn expand5(c5: u8) -> u8 {
     (c5 << 3) | (c5 >> 2)
 }
 
-/// 5-bit-quantize then 8-bit-expand each channel, then project to BT.601
-/// luma. Returns a 240×160 row-major luma buffer in the range [0, 255].
-///
-/// The quantize-then-expand pass is what gives us invariance to
-/// emulator-specific 5→8 expansion choices: any two emulators that agree
-/// on the GBA's 15-bit output will produce identical luma here.
-fn framebuffer_to_luma(fb: &[u32; GBA_PIXELS]) -> Vec<f32> {
-    let mut out = vec![0.0f32; GBA_PIXELS];
-    for (i, &px) in fb.iter().enumerate() {
-        let r8 = (px & 0xFF) as u8;
-        let g8 = ((px >> 8) & 0xFF) as u8;
-        let b8 = ((px >> 16) & 0xFF) as u8;
-        // Quant5 then canonical-expand. `c8 >> 3` is the 5-bit value.
-        let r = expand5(r8 >> 3) as f32;
-        let g = expand5(g8 >> 3) as f32;
-        let b = expand5(b8 >> 3) as f32;
-        // BT.601 luma — matches how Mesen's own luma debug output
-        // projects 5-bit RGB to grayscale.
-        out[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+/// Compile-time generator for 5-bit channel → BT.601 luma contribution LUTs.
+/// Derivation: for each 5-bit channel `c in 0..32`, `expand5(c) = (c << 3) | (c >> 2)`
+/// lies in `[0, 255]` (exact in IEEE-754 binary32), and `coeff * (expand5(c) as f32)`
+/// reproduces the exact binary32 product of `0.299 * r`, `0.587 * g`, or `0.114 * b`
+/// with 0 ULP drift.
+const fn make_luma_lut(coeff: f32) -> [f32; 32] {
+    let mut table = [0.0f32; 32];
+    let mut c = 0usize;
+    while c < 32 {
+        table[c] = coeff * (expand5(c as u8) as f32);
+        c += 1;
     }
-    out
+    table
 }
 
-/// Prewitt 3×3 gradient magnitude on a luma buffer. Boundary is
-/// replicated (standard `conv2(_, _, 'same')` semantics from the
-/// reference Matlab implementation). Returns a 240×160 gradient-
-/// magnitude buffer.
+const LUMA_R: [f32; 32] = make_luma_lut(0.299);
+const LUMA_G: [f32; 32] = make_luma_lut(0.587);
+const LUMA_B: [f32; 32] = make_luma_lut(0.114);
+
+/// 5-bit-quantize, canonical 5→8 expand, and project one `0xAABBGGRR` pixel to
+/// BT.601 luma in `[0, 255]`. Exact binary32 match (`0 ULP`) to
+/// `0.299 * r + 0.587 * g + 0.114 * b`.
+#[inline(always)]
+fn pixel_luma(px: u32) -> f32 {
+    let r5 = ((px >> 3) & 0x1F) as usize;
+    let g5 = ((px >> 11) & 0x1F) as usize;
+    let b5 = ((px >> 19) & 0x1F) as usize;
+    (LUMA_R[r5] + LUMA_G[g5]) + LUMA_B[b5]
+}
+
+/// Convert one 240-pixel scanline to BT.601 luma in-place.
+/// Uses pure integer bit-ops + `f32` arithmetic (`expand5`) so LLVM auto-vectorizes
+/// all 240 pixels (`30 × 8` AVX2 lanes / `60 × 4` NEON lanes) with `0 ULP` exactness.
+#[inline]
+fn fill_luma_row(src: &[u32; GBA_W], dst: &mut [f32; GBA_W]) {
+    for i in 0..GBA_W {
+        let px = src[i];
+        let r5 = (px >> 3) & 0x1F;
+        let g5 = (px >> 11) & 0x1F;
+        let b5 = (px >> 19) & 0x1F;
+        let r = ((r5 << 3) | (r5 >> 2)) as f32;
+        let g = ((g5 << 3) | (g5 >> 2)) as f32;
+        let b = ((b5 << 3) | (b5 >> 2)) as f32;
+        dst[i] = (0.299 * r + 0.587 * g) + 0.114 * b;
+    }
+}
+
+/// Prewitt 3×3 gradient magnitude on a single scanline, given the three adjacent
+/// luma rows `(prev, curr, next)` with replicated left/right boundaries.
 ///
-/// Prewitt (not Sobel) is what the GMSD paper uses. The kernels:
+/// The interior loop (`1..GBA_W - 1`, 99.2% of pixels) is completely branchless
+/// and preserves the exact left-to-right summation order of the reference Prewitt
+/// kernels:
 ///
 /// ```text
 ///     hx = (1/3)·[  1  0 -1  ;  1  0 -1  ;  1  0 -1 ]
 ///     hy = (1/3)·[  1  1  1  ;  0  0  0  ; -1 -1 -1 ]
 /// ```
-///
-/// The `/3` keeps gradient values on the same scale as the source luma,
-/// so the published `T=170` constant applies without rescaling.
-fn gradient_magnitude(luma: &[f32]) -> Vec<f32> {
-    debug_assert_eq!(luma.len(), GBA_PIXELS);
-    let w = GBA_W as isize;
-    let h = GBA_H as isize;
-    let at = |x: isize, y: isize| -> f32 {
-        let xc = x.clamp(0, w - 1) as usize;
-        let yc = y.clamp(0, h - 1) as usize;
-        luma[yc * GBA_W + xc]
-    };
-    let mut out = vec![0.0f32; GBA_PIXELS];
-    for y in 0..h {
-        for x in 0..w {
-            // horizontal: sum over the three rows of (right − left).
-            let gx = (at(x + 1, y - 1) - at(x - 1, y - 1)
-                + at(x + 1, y) - at(x - 1, y)
-                + at(x + 1, y + 1) - at(x - 1, y + 1))
-                / 3.0;
-            // vertical: sum over the three columns of (bottom − top).
-            let gy = (at(x - 1, y + 1) - at(x - 1, y - 1)
-                + at(x, y + 1) - at(x, y - 1)
-                + at(x + 1, y + 1) - at(x + 1, y - 1))
-                / 3.0;
-            out[(y as usize) * GBA_W + (x as usize)] = (gx * gx + gy * gy).sqrt();
-        }
+#[inline]
+fn prewitt_row(
+    prev: &[f32; GBA_W],
+    curr: &[f32; GBA_W],
+    next: &[f32; GBA_W],
+    out: &mut [f32; GBA_W],
+) {
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn prewitt_px(
+        p00: f32,
+        p01: f32,
+        p02: f32,
+        p10: f32,
+        p12: f32,
+        p20: f32,
+        p21: f32,
+        p22: f32,
+    ) -> f32 {
+        let gx = (p02 - p00 + p12 - p10 + p22 - p20) / 3.0;
+        let gy = (p20 - p00 + p21 - p01 + p22 - p02) / 3.0;
+        (gx * gx + gy * gy).sqrt()
     }
-    out
+
+    // Left boundary x = 0 (replicated x - 1 -> 0).
+    out[0] = prewitt_px(
+        prev[0], prev[0], prev[1],
+        curr[0], curr[1],
+        next[0], next[0], next[1],
+    );
+
+    // Branchless interior x = 1..GBA_W - 1 using fixed-length sub-slices so
+    // LLVM eliminates all bounds checks and auto-vectorizes the 3×3 stencil.
+    let n_int = GBA_W - 2;
+    let (p0m, p0c, p0p) = (&prev[..n_int], &prev[1..n_int + 1], &prev[2..n_int + 2]);
+    let (p1m, p1p) = (&curr[..n_int], &curr[2..n_int + 2]);
+    let (p2m, p2c, p2p) = (&next[..n_int], &next[1..n_int + 1], &next[2..n_int + 2]);
+    let out_int = &mut out[1..n_int + 1];
+    for i in 0..n_int {
+        out_int[i] = prewitt_px(
+            p0m[i], p0c[i], p0p[i],
+            p1m[i], p1p[i],
+            p2m[i], p2c[i], p2p[i],
+        );
+    }
+
+    // Right boundary x = GBA_W - 1 (replicated x + 1 -> GBA_W - 1).
+    let last = GBA_W - 1;
+    out[last] = prewitt_px(
+        prev[last - 1], prev[last], prev[last],
+        curr[last - 1], curr[last],
+        next[last - 1], next[last], next[last],
+    );
 }
 
 /// Gradient Magnitude Similarity Deviation between two framebuffers.
@@ -107,21 +155,56 @@ fn gradient_magnitude(luma: &[f32]) -> Vec<f32> {
 /// salient local defects than a mean-pooled gradient similarity would
 /// be — see the GMSD paper's Figure 4.
 pub fn gmsd(ref_fb: &[u32; GBA_PIXELS], cand_fb: &[u32; GBA_PIXELS]) -> f32 {
-    let ref_luma = framebuffer_to_luma(ref_fb);
-    let cand_luma = framebuffer_to_luma(cand_fb);
-    let gr = gradient_magnitude(&ref_luma);
-    let gc = gradient_magnitude(&cand_luma);
+    // 3-row rolling luma ring buffers eliminate 4 full-frame heap allocations
+    // (ref_luma, cand_luma, gr, gc = 614.4 KiB/call) while keeping only the
+    // single GMS map buffer needed for the exact two-pass variance.
+    let mut r_rows = [[0.0f32; GBA_W]; 3];
+    let mut c_rows = [[0.0f32; GBA_W]; 3];
+    let mut gr_row = [0.0f32; GBA_W];
+    let mut gc_row = [0.0f32; GBA_W];
 
-    let n = GBA_PIXELS as f32;
+    #[inline(always)]
+    fn row_slice(fb: &[u32; GBA_PIXELS], y: usize) -> &[u32; GBA_W] {
+        fb[y * GBA_W..(y + 1) * GBA_W].try_into().unwrap()
+    }
+
+    fill_luma_row(row_slice(ref_fb, 0), &mut r_rows[0]);
+    fill_luma_row(row_slice(cand_fb, 0), &mut c_rows[0]);
+    fill_luma_row(row_slice(ref_fb, 1), &mut r_rows[1]);
+    fill_luma_row(row_slice(cand_fb, 1), &mut c_rows[1]);
+
     let mut gms = vec![0.0f32; GBA_PIXELS];
     let mut mean = 0.0f32;
-    for i in 0..GBA_PIXELS {
-        let num = 2.0 * gr[i] * gc[i] + GMSD_T;
-        let den = gr[i] * gr[i] + gc[i] * gc[i] + GMSD_T;
-        let v = num / den;
-        gms[i] = v;
-        mean += v;
+
+    for y in 0..GBA_H {
+        let (prev_i, curr_i, next_i) = if y == 0 {
+            (0, 0, 1)
+        } else if y + 1 < GBA_H {
+            let next_slot = (y + 1) % 3;
+            fill_luma_row(row_slice(ref_fb, y + 1), &mut r_rows[next_slot]);
+            fill_luma_row(row_slice(cand_fb, y + 1), &mut c_rows[next_slot]);
+            ((y - 1) % 3, y % 3, next_slot)
+        } else {
+            ((y - 1) % 3, y % 3, y % 3)
+        };
+
+        prewitt_row(&r_rows[prev_i], &r_rows[curr_i], &r_rows[next_i], &mut gr_row);
+        prewitt_row(&c_rows[prev_i], &c_rows[curr_i], &c_rows[next_i], &mut gc_row);
+
+        let gms_row = &mut gms[y * GBA_W..(y + 1) * GBA_W];
+        for x in 0..GBA_W {
+            let gr = gr_row[x];
+            let gc = gc_row[x];
+            let num = 2.0 * gr * gc + GMSD_T;
+            let den = gr * gr + gc * gc + GMSD_T;
+            gms_row[x] = num / den;
+        }
+        for &v in gms_row.iter() {
+            mean += v;
+        }
     }
+
+    let n = GBA_PIXELS as f32;
     mean /= n;
     let mut var = 0.0f32;
     for &v in &gms {
@@ -141,70 +224,86 @@ pub const SSIM_FLOORED_PERCEPTUAL_FLOOR: f32 = 0.15;
 /// Block size for `ssim_floored`. The 240×160 frame splits into
 /// 24×16 = 384 non-overlapping 10×10 blocks.
 const SSIM_FLOORED_BLOCK: usize = 10;
+const SSIM_BLOCKS_X: usize = GBA_W / SSIM_FLOORED_BLOCK;
+const SSIM_BLOCKS_Y: usize = GBA_H / SSIM_FLOORED_BLOCK;
 
 /// Classical L·C·S block SSIM with a sub-JND floor, averaged over
 /// all non-overlapping 10×10 blocks. Inputs are the quant5 + BT.601
-/// luma produced by `framebuffer_to_luma`, shared with the legacy
-/// GMSD path so both metrics speak the same pixel units.
+/// luma shared with the legacy GMSD path so both metrics speak the
+/// same pixel units.
 ///
 /// Aggregation: per block, compute 1 − SSIM_block; contribute it if
 /// ≥ PERCEPTUAL_FLOOR, else zero. Mean over blocks. Result is a
 /// structural defect in [0, 1].
 pub fn ssim_floored(ref_fb: &[u32; GBA_PIXELS], cand_fb: &[u32; GBA_PIXELS]) -> f32 {
-    let r = framebuffer_to_luma(ref_fb);
-    let c = framebuffer_to_luma(cand_fb);
-    let w = GBA_W;
-    let h = GBA_H;
-    let block = SSIM_FLOORED_BLOCK;
     // Wang et al. 2004 constants on an 8-bit luma range. Same as
     // the reference SSIM paper; K1=0.01, K2=0.03.
     let c1 = (0.01 * 255.0f32).powi(2);
     let c2 = (0.03 * 255.0f32).powi(2);
+    let n = (SSIM_FLOORED_BLOCK * SSIM_FLOORED_BLOCK) as f32;
+    let n_total = (SSIM_BLOCKS_X * SSIM_BLOCKS_Y) as f32;
+
+    // Band-fused 10-row strip evaluation: zero heap allocations (~2.4 KiB stack),
+    // sequential scanline luma conversion, and exact per-block (dy, dx) accumulation order.
+    let mut r_row = [0.0f32; GBA_W];
+    let mut c_row = [0.0f32; GBA_W];
     let mut sum_defect = 0.0f32;
-    let mut n_total = 0u32;
-    let mut y = 0;
-    while y + block <= h {
-        let mut x = 0;
-        while x + block <= w {
-            let mut s_r = 0.0f32;
-            let mut s_c = 0.0f32;
-            let mut ss_r = 0.0f32;
-            let mut ss_c = 0.0f32;
-            let mut sxy = 0.0f32;
-            let n = (block * block) as f32;
-            for dy in 0..block {
-                for dx in 0..block {
-                    let i = (y + dy) * w + (x + dx);
-                    let rv = r[i];
-                    let cv = c[i];
-                    s_r += rv;
-                    s_c += cv;
-                    ss_r += rv * rv;
-                    ss_c += cv * cv;
-                    sxy += rv * cv;
+
+    for by in 0..SSIM_BLOCKS_Y {
+        let mut s_r = [0.0f32; SSIM_BLOCKS_X];
+        let mut s_c = [0.0f32; SSIM_BLOCKS_X];
+        let mut ss_r = [0.0f32; SSIM_BLOCKS_X];
+        let mut ss_c = [0.0f32; SSIM_BLOCKS_X];
+        let mut sxy = [0.0f32; SSIM_BLOCKS_X];
+
+        let y0 = by * SSIM_FLOORED_BLOCK;
+        for dy in 0..SSIM_FLOORED_BLOCK {
+            let row_start = (y0 + dy) * GBA_W;
+            let r_src: &[u32; GBA_W] = ref_fb[row_start..row_start + GBA_W].try_into().unwrap();
+            let c_src: &[u32; GBA_W] = cand_fb[row_start..row_start + GBA_W].try_into().unwrap();
+            fill_luma_row(r_src, &mut r_row);
+            fill_luma_row(c_src, &mut c_row);
+
+            for bx in 0..SSIM_BLOCKS_X {
+                let x0 = bx * SSIM_FLOORED_BLOCK;
+                let mut ar = s_r[bx];
+                let mut ac = s_c[bx];
+                let mut arr = ss_r[bx];
+                let mut acc = ss_c[bx];
+                let mut arc = sxy[bx];
+                for dx in 0..SSIM_FLOORED_BLOCK {
+                    let rv = r_row[x0 + dx];
+                    let cv = c_row[x0 + dx];
+                    ar += rv;
+                    ac += cv;
+                    arr += rv * rv;
+                    acc += cv * cv;
+                    arc += rv * cv;
                 }
+                s_r[bx] = ar;
+                s_c[bx] = ac;
+                ss_r[bx] = arr;
+                ss_c[bx] = acc;
+                sxy[bx] = arc;
             }
-            let mu_r = s_r / n;
-            let mu_c = s_c / n;
-            let var_r = (ss_r / n - mu_r * mu_r).max(0.0);
-            let var_c = (ss_c / n - mu_c * mu_c).max(0.0);
-            let cov = sxy / n - mu_r * mu_c;
+        }
+
+        for bx in 0..SSIM_BLOCKS_X {
+            let mu_r = s_r[bx] / n;
+            let mu_c = s_c[bx] / n;
+            let var_r = (ss_r[bx] / n - mu_r * mu_r).max(0.0);
+            let var_c = (ss_c[bx] / n - mu_c * mu_c).max(0.0);
+            let cov = sxy[bx] / n - mu_r * mu_c;
             let l = (2.0 * mu_r * mu_c + c1) / (mu_r * mu_r + mu_c * mu_c + c1);
             let cs = (2.0 * cov + c2) / (var_r + var_c + c2);
             let block_ssim = (l * cs).clamp(0.0, 1.0);
             let block_defect = 1.0 - block_ssim;
-            n_total += 1;
             if block_defect >= SSIM_FLOORED_PERCEPTUAL_FLOOR {
                 sum_defect += block_defect;
             }
-            x += block;
         }
-        y += block;
     }
-    if n_total == 0 {
-        return 0.0;
-    }
-    (sum_defect / n_total as f32).clamp(0.0, 1.0)
+    (sum_defect / n_total).clamp(0.0, 1.0)
 }
 
 /// Mean per-pixel luma absolute error. Audit-only diagnostic: a
@@ -217,11 +316,9 @@ pub fn ssim_floored(ref_fb: &[u32; GBA_PIXELS], cand_fb: &[u32; GBA_PIXELS]) -> 
 /// Runs on the same quant-and-expand luma as `ssim_floored`, so both
 /// diagnostics speak the same units.
 pub fn luma_mae(ref_fb: &[u32; GBA_PIXELS], cand_fb: &[u32; GBA_PIXELS]) -> f32 {
-    let ref_luma = framebuffer_to_luma(ref_fb);
-    let cand_luma = framebuffer_to_luma(cand_fb);
     let mut acc = 0.0f32;
-    for i in 0..GBA_PIXELS {
-        acc += (ref_luma[i] - cand_luma[i]).abs();
+    for (&rp, &cp) in ref_fb.iter().zip(cand_fb.iter()) {
+        acc += (pixel_luma(rp) - pixel_luma(cp)).abs();
     }
     acc / GBA_PIXELS as f32
 }
@@ -296,4 +393,175 @@ pub fn defect_threshold_clamped(defects: &mut [f32]) -> f32 {
     let idx = ((defects.len() as f32) * TAU_PERCENTILE) as usize;
     let idx = idx.min(defects.len() - 1);
     defects[idx].clamp(TAU_MIN, TAU_MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_pixel_luma_formula(px: u32) -> f32 {
+        let r8 = (px & 0xFF) as u8;
+        let g8 = ((px >> 8) & 0xFF) as u8;
+        let b8 = ((px >> 16) & 0xFF) as u8;
+        let r = expand5(r8 >> 3) as f32;
+        let g = expand5(g8 >> 3) as f32;
+        let b = expand5(b8 >> 3) as f32;
+        0.299 * r + 0.587 * g + 0.114 * b
+    }
+
+    fn ref_gradient_magnitude(luma: &[f32; GBA_PIXELS]) -> Vec<f32> {
+        let w = GBA_W as isize;
+        let h = GBA_H as isize;
+        let at = |x: isize, y: isize| -> f32 {
+            let xc = x.clamp(0, w - 1) as usize;
+            let yc = y.clamp(0, h - 1) as usize;
+            luma[yc * GBA_W + xc]
+        };
+        let mut out = vec![0.0f32; GBA_PIXELS];
+        for y in 0..h {
+            for x in 0..w {
+                let gx = (at(x + 1, y - 1) - at(x - 1, y - 1)
+                    + at(x + 1, y) - at(x - 1, y)
+                    + at(x + 1, y + 1) - at(x - 1, y + 1))
+                    / 3.0;
+                let gy = (at(x - 1, y + 1) - at(x - 1, y - 1)
+                    + at(x, y + 1) - at(x, y - 1)
+                    + at(x + 1, y + 1) - at(x + 1, y - 1))
+                    / 3.0;
+                out[(y as usize) * GBA_W + (x as usize)] = (gx * gx + gy * gy).sqrt();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn luma_lut_and_row_match_exact_formula() {
+        for c in 0u32..32 {
+            assert_eq!(LUMA_R[c as usize].to_bits(), (0.299f32 * expand5(c as u8) as f32).to_bits());
+            assert_eq!(LUMA_G[c as usize].to_bits(), (0.587f32 * expand5(c as u8) as f32).to_bits());
+            assert_eq!(LUMA_B[c as usize].to_bits(), (0.114f32 * expand5(c as u8) as f32).to_bits());
+        }
+        let mut row_px = [0u32; GBA_W];
+        for (i, slot) in row_px.iter_mut().enumerate() {
+            let r = ((i * 7) & 0xFF) as u32;
+            let g = ((i * 13) & 0xFF) as u32;
+            let b = ((i * 29) & 0xFF) as u32;
+            let a = ((i * 53) & 0xFF) as u32;
+            *slot = (a << 24) | (b << 16) | (g << 8) | r;
+        }
+        let mut row_luma = [0.0f32; GBA_W];
+        fill_luma_row(&row_px, &mut row_luma);
+        for i in 0..GBA_W {
+            let expected = ref_pixel_luma_formula(row_px[i]);
+            assert_eq!(pixel_luma(row_px[i]).to_bits(), expected.to_bits());
+            assert_eq!(row_luma[i].to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn ssim_and_mae_edge_cases() {
+        let black = Box::new([0u32; GBA_PIXELS]);
+        let black_alpha = Box::new([0xFF00_0000u32; GBA_PIXELS]);
+        let white = Box::new([0xFFFF_FFFFu32; GBA_PIXELS]);
+        let mut low_bits_only = Box::new([0x0080_4020u32; GBA_PIXELS]);
+        let mut low_bits_alt = low_bits_only.clone();
+        for (i, px) in low_bits_alt.iter_mut().enumerate() {
+            let low = ((i as u32) & 7) | (((i as u32 * 3) & 7) << 8) | (((i as u32 * 5) & 7) << 16);
+            *px = (*px & 0x00F8_F8F8) | low | 0xAB00_0000;
+        }
+        low_bits_only[0] |= 0x1200_0000;
+
+        assert_eq!(ssim_floored(&black, &black_alpha), 0.0);
+        assert_eq!(luma_mae(&black, &black_alpha), 0.0);
+        assert_eq!(gmsd(&black, &black_alpha), 0.0);
+
+        // Quant5 invariance: bottom 3 bits per channel and alpha must not affect metrics.
+        assert_eq!(ssim_floored(&low_bits_only, &low_bits_alt), 0.0);
+        assert_eq!(luma_mae(&low_bits_only, &low_bits_alt), 0.0);
+        assert_eq!(gmsd(&low_bits_only, &low_bits_alt), 0.0);
+
+        // Full white vs full black: MAE = 255.0 exact, SSIM defect near 1.0.
+        assert_eq!(luma_mae(&white, &black), 255.0);
+        assert!((ssim_floored(&white, &black) - 0.99990076).abs() < 1e-6);
+
+        // Perceptual floor gate (0.15):
+        // - Sub-floor shift (luma 132 vs 165 -> block_defect ~0.025 < 0.15) contributes 0.
+        let mut sub_floor = Box::new([0x0080_8080u32; GBA_PIXELS]);
+        let ref_mid = sub_floor.clone();
+        for dy in 0..10 {
+            for dx in 0..10 {
+                sub_floor[dy * GBA_W + dx] = 0x00A0_A0A0;
+            }
+        }
+        assert_eq!(ssim_floored(&ref_mid, &sub_floor), 0.0);
+
+        // - Above-floor moderate shift (luma 66 vs 198 -> block_defect ~0.40 in [0.15, 0.50))
+        //   must contribute ~0.40 / 384.
+        let mut mod_block = Box::new([0x0040_4040u32; GBA_PIXELS]);
+        let ref_dark = mod_block.clone();
+        for dy in 0..10 {
+            for dx in 0..10 {
+                mod_block[dy * GBA_W + dx] = 0x00C0_C0C0;
+            }
+        }
+        let s_mod = ssim_floored(&ref_dark, &mod_block);
+        assert!(s_mod > 0.0009 && s_mod < 0.0012, "unexpected moderate-block ssim defect: {s_mod}");
+
+        // Single-block full inversion (1/384 of frame) contributes ~1/384.
+        let mut one_block = black.clone();
+        for dy in 0..10 {
+            for dx in 0..10 {
+                one_block[dy * GBA_W + dx] = 0x00FF_FFFF;
+            }
+        }
+        let s = ssim_floored(&one_block, &black);
+        assert!(s > 0.002 && s < 0.003, "unexpected single-block ssim defect: {s}");
+    }
+
+    #[test]
+    fn gmsd_matches_clamped_reference_including_corners_and_borders() {
+        let mut a = Box::new([0u32; GBA_PIXELS]);
+        let mut b = Box::new([0u32; GBA_PIXELS]);
+        // Exercise all four corners, borders, and interior rows across all ring slots (y % 3).
+        a[0] = 0x00FF_FFFF;
+        a[GBA_W - 1] = 0x00F8_8040;
+        a[(GBA_H - 1) * GBA_W] = 0x0040_F880;
+        a[GBA_H * GBA_W - 1] = 0x0080_40F8;
+        for y in 0..GBA_H {
+            for x in 0..GBA_W {
+                let idx = y * GBA_W + x;
+                let base = (((x * 11 + y * 17) & 0xF8) as u32)
+                    | ((((x * 5 + y * 23) & 0xF8) as u32) << 8)
+                    | ((((x * 19 + y * 3) & 0xF8) as u32) << 16);
+                if a[idx] == 0 {
+                    a[idx] = base;
+                }
+                b[idx] = if (x + y) % 13 == 0 { base ^ 0x0038_7018 } else { base };
+            }
+        }
+
+        let mut la = [0.0f32; GBA_PIXELS];
+        let mut lb = [0.0f32; GBA_PIXELS];
+        for i in 0..GBA_PIXELS {
+            la[i] = ref_pixel_luma_formula(a[i]);
+            lb[i] = ref_pixel_luma_formula(b[i]);
+        }
+        let gr = ref_gradient_magnitude(&la);
+        let gc = ref_gradient_magnitude(&lb);
+        let n = GBA_PIXELS as f32;
+        let mut gms_ref = vec![0.0f32; GBA_PIXELS];
+        let mut mean = 0.0f32;
+        for i in 0..GBA_PIXELS {
+            let v = (2.0 * gr[i] * gc[i] + GMSD_T) / (gr[i] * gr[i] + gc[i] * gc[i] + GMSD_T);
+            gms_ref[i] = v;
+            mean += v;
+        }
+        mean /= n;
+        let var: f32 = gms_ref.iter().map(|&v| (v - mean) * (v - mean)).sum();
+        let expected = (var / n).sqrt();
+
+        let got = gmsd(&a, &b);
+        assert_eq!(got.to_bits(), expected.to_bits(), "gmsd bit mismatch: {got} vs {expected}");
+        assert!(got > 0.01);
+    }
 }
