@@ -9,11 +9,15 @@
 //! reference is one more impl with no changes to `lockstep()`.
 
 pub mod audio;
+#[cfg(target_arch = "x86_64")]
+mod audio_simd;
 pub mod media;
 pub mod replay;
 pub mod result;
 pub mod video;
 pub mod video_encode;
+#[cfg(target_arch = "x86_64")]
+mod video_simd;
 
 #[cfg(mesen_available)]
 pub mod mesen;
@@ -138,6 +142,17 @@ pub fn quant5(px: u32) -> u32 {
 
 /// Per-frame pixel diff in 5-bit space.
 pub fn diff_frame(a: &[u32; GBA_PIXELS], b: &[u32; GBA_PIXELS]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if video_simd::has_avx512() {
+            // SAFETY: AVX-512F+BW+VL runtime-checked above.
+            return unsafe { video_simd::diff_frame_avx512(a, b) };
+        }
+        if video_simd::has_avx2() {
+            // SAFETY: AVX2 runtime-checked above.
+            return unsafe { video_simd::diff_frame_avx2(a, b) };
+        }
+    }
     let mut count = 0;
     for i in 0..GBA_PIXELS {
         if quant5(a[i]) != quant5(b[i]) {
@@ -208,14 +223,24 @@ pub fn lockstep(
 
     let mut r = CompareResult::new(n_frames);
     let audio_rate = reference.audio_rate();
-    let mut ref_audio: Vec<i16> = Vec::new();
-    let mut cand_audio: Vec<i16> = Vec::new();
+    let est_audio_samples =
+        (n_frames as usize) * (((audio_rate as usize / 60).max(1) + 4) * 2);
+    let mut ref_audio: Vec<i16> = Vec::with_capacity(est_audio_samples);
+    let mut cand_audio: Vec<i16> = Vec::with_capacity(est_audio_samples);
 
     // Track consecutive-reference `ssim_floored` defects on frames
     // where the ref actually changes (in 5-bit-quantized space). The
     // motion gate keeps long idle stalls from collapsing the p90
-    // estimator to zero.
-    let mut prev_ref_fb: [u32; GBA_PIXELS] = [0; GBA_PIXELS];
+    // estimator to zero. Heap-allocated once per replay to keep stack
+    // usage small on rayon workers while staying warm in L2 cache.
+    let mut prev_ref_fb: Box<[u32; GBA_PIXELS]> = vec![0u32; GBA_PIXELS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let mut prev_ref_luma: Box<[f32; GBA_PIXELS]> = vec![0.0f32; GBA_PIXELS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
     let mut ref_defects: Vec<f32> = Vec::with_capacity(n_frames as usize);
     // Per-frame "is this a new run" flags, for the run-collapsed audit
     // score. Frame 0 always starts a new run; later frames start a new
@@ -246,27 +271,21 @@ pub fn lockstep(
             }
         }
 
-        // Structural defect: floored-SSIM on 10×10 blocks of quant-and-
-        // expand luma. Zero when ref/cand agree in 5-bit space; grows
-        // as edges/gradients diverge. Global luma drift with preserved
-        // edges is captured separately as `audit_luma_mae`, not scored.
-        let mut defect = video::ssim_floored(ref_fb, cand_fb);
-        // Blank-frame gate: when the candidate is flat (≥99.9% one
-        // colour) but the reference isn't, force the defect to its
-        // max so the sigmoid can't forgive a stuck/black candidate
-        // via a permissive τ.
-        if is_flat_frame(cand_fb) && !is_flat_frame(ref_fb) {
-            defect = 1.0;
-        }
-        r.histogram.push(defect);
+        // Single-pass fused video scoring: computes floored-SSIM (with
+        // blank-frame gate), audit luma MAE, 5-bit pixel diff count,
+        // motion gate, and consecutive-reference floored-SSIM (reusing
+        // cached previous-frame luma) in one pass over the framebuffers.
+        let cmp = video::compare_frame_fused(
+            ref_fb,
+            cand_fb,
+            &mut prev_ref_fb,
+            &mut prev_ref_luma,
+            frame,
+        );
+        r.histogram.push(cmp.ssim_defect);
+        r.audit_luma_mae_frames.push(cmp.luma_mae);
 
-        // Luma MAE — audit only, not scored in v1. Written per-frame so
-        // the final replay-level mean is a simple average downstream.
-        r.audit_luma_mae_frames.push(video::luma_mae(ref_fb, cand_fb));
-
-        // Pixel-count diagnostics. Independent of the scored metric;
-        // for human-readable reports where pixel counts are legible.
-        let raw_diff = diff_frame(ref_fb, cand_fb);
+        let raw_diff = cmp.raw_diff;
         if raw_diff > NOISE_FLOOR {
             r.diverging_frames += 1;
             r.total_diff_pixels += raw_diff as u64;
@@ -279,12 +298,10 @@ pub fn lockstep(
             }
         }
 
-        let in_motion = frame == 0 || video::ref_in_motion(&prev_ref_fb, ref_fb);
-        new_run.push(in_motion);
-        if frame > 0 && in_motion {
-            ref_defects.push(video::ssim_floored(&prev_ref_fb, ref_fb));
+        new_run.push(cmp.in_motion);
+        if let Some(ref_defect) = cmp.ref_ssim_defect {
+            ref_defects.push(ref_defect);
         }
-        prev_ref_fb.copy_from_slice(ref_fb);
 
         // ── Audio ──
         let ra = reference.drain_audio();
@@ -304,12 +321,16 @@ pub fn lockstep(
 
     // Audio scoring: per-frame log-mel L1 → sigmoid with τ = p90 of
     // the reference's own adjacent-frame diffs (silent pairs excluded).
-    // Mirrors the video scorer — see `audio::score_logmel_detailed`.
-    r.audio_diff_threshold = audio::derive_threshold(&ref_audio, audio_rate) as f32;
-    if let Some(s) = audio::score_logmel_detailed(
-        &ref_audio,
+    // Build the FFT/mel context and reference spectrogram once and reuse
+    // them for both τ derivation and candidate scoring.
+    let audio_ctx = audio::LogMelContext::new(audio_rate);
+    let (ref_spec, ref_flags) = audio::log_mel_spectrogram(&audio_ctx, &ref_audio);
+    r.audio_diff_threshold = audio::audio_threshold(&ref_spec, &ref_flags) as f32;
+    if let Some(s) = audio::score_logmel_detailed_with_ref(
+        &audio_ctx,
+        &ref_spec,
+        &ref_flags,
         &cand_audio,
-        audio_rate,
         r.audio_diff_threshold as f64,
     ) {
         r.audio_score = Some(s.mean);
@@ -358,6 +379,17 @@ pub const FLAT_FRAME_THRESHOLD: f64 = 0.999;
 /// True when ≥ `FLAT_FRAME_THRESHOLD` of the frame's pixels match its
 /// first pixel.
 pub fn is_flat_frame(fb: &[u32; GBA_PIXELS]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if video_simd::has_avx512() {
+            // SAFETY: AVX-512F+BW+VL runtime-checked above.
+            return unsafe { video_simd::is_flat_frame_avx512(fb) };
+        }
+        if video_simd::has_avx2() {
+            // SAFETY: AVX2 runtime-checked above.
+            return unsafe { video_simd::is_flat_frame_avx2(fb) };
+        }
+    }
     let first = fb[0];
     let matching = fb.iter().filter(|&&p| p == first).count();
     matching as f64 / GBA_PIXELS as f64 >= FLAT_FRAME_THRESHOLD
@@ -370,4 +402,64 @@ pub struct LockstepOutput {
     pub ref_audio: Vec<i16>,
     pub cand_audio: Vec<i16>,
     pub audio_rate: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRef {
+        fb: [u32; GBA_PIXELS],
+        frame: u32,
+        freq_mul: f64,
+    }
+
+    impl MockRef {
+        fn new(freq_mul: f64) -> Self {
+            Self { fb: [0; GBA_PIXELS], frame: 0, freq_mul }
+        }
+    }
+
+    impl Reference for MockRef {
+        fn name(&self) -> &str { "mock" }
+        fn run_frame(&mut self) {
+            self.frame += 1;
+            let fill = ((self.frame * 17) & 0xF8) | (((self.frame * 9) & 0xF8) << 8);
+            self.fb.fill(fill);
+            self.fb[0] = 0x00FF_FFFF;
+        }
+        fn set_keys(&mut self, _keys: u16) {}
+        fn framebuffer(&self) -> &[u32; GBA_PIXELS] { &self.fb }
+        fn drain_audio(&mut self) -> Vec<i16> {
+            let pairs = 546usize;
+            let mut out = Vec::with_capacity(pairs * 2);
+            let base = (self.frame as usize) * pairs;
+            for i in 0..pairs {
+                let t = (base + i) as f64 / 32768.0;
+                let v = ((2.0 * std::f64::consts::PI * 440.0 * self.freq_mul * t).sin() * 10000.0) as i16;
+                out.push(v);
+                out.push(v);
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn lockstep_shared_audio_matches_standalone_scoring() {
+        let mut r = MockRef::new(1.0);
+        let mut c = MockRef::new(1.02);
+        let replay = InputReplay::new();
+        let out = lockstep(&mut r, &mut c, 10, &replay, None);
+        let tau = audio::derive_threshold(&out.ref_audio, out.audio_rate) as f32;
+        assert_eq!(out.result.audio_diff_threshold.to_bits(), tau.to_bits());
+        let detailed = audio::score_logmel_detailed(
+            &out.ref_audio,
+            &out.cand_audio,
+            out.audio_rate,
+            tau as f64,
+        )
+        .unwrap();
+        assert_eq!(out.result.audio_score.unwrap().to_bits(), detailed.mean.to_bits());
+        assert_eq!(out.result.audio_frame_scores.len(), detailed.per_frame.len());
+    }
 }
