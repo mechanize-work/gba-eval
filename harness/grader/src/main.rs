@@ -64,17 +64,32 @@ impl Default for GraderConfig {
 }
 
 impl GraderConfig {
-    fn load(path: &Path) -> Result<Self> {
+    fn load(corpus_dir: &Path, config_path: Option<&Path>) -> Result<Self> {
+        let default_path = corpus_dir.join("grader.yaml");
+        let path = config_path.unwrap_or(&default_path);
         match std::fs::read_to_string(path) {
             Ok(s) => serde_yaml::from_str(&s)
                 .with_context(|| format!("parsing {path:?}")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if config_path.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("note: {path:?} not found, using defaults");
                 Ok(Self::default())
             }
             Err(e) => Err(e).with_context(|| format!("reading {path:?}")),
         }
     }
+}
+
+#[test]
+fn only_an_implicit_config_can_be_missing() {
+    let dir = std::env::temp_dir().join(format!("gba-no-config-{}", std::process::id()));
+    let path = dir.join("grader.yaml");
+    assert!(!path.exists());
+    assert!(GraderConfig::load(&dir, None).is_ok());
+    let err = GraderConfig::load(&dir, Some(&path)).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 fn main() -> Result<()> {
@@ -122,8 +137,7 @@ fn main() -> Result<()> {
     let corpus_dir = PathBuf::from(&positionals[1]);
     let out_dir = PathBuf::from(&positionals[2]);
 
-    let config_path = config_path.unwrap_or_else(|| corpus_dir.join("grader.yaml"));
-    let config = GraderConfig::load(&config_path)?;
+    let config = GraderConfig::load(&corpus_dir, config_path.as_deref())?;
 
     // ─── Load reference wasm ────────────────────────────────────────────
     // The reference is any wasm implementing the ABI. Default is the
@@ -534,8 +548,7 @@ fn precompute_cache(
         std::process::exit(2);
     }
     let corpus_dir = PathBuf::from(&positionals[0]);
-    let config_path = config_path.unwrap_or_else(|| corpus_dir.join("grader.yaml"));
-    let config = GraderConfig::load(&config_path)?;
+    let config = GraderConfig::load(&corpus_dir, config_path.as_deref())?;
 
     let ref_wasm_path = reference_override
         .unwrap_or_else(|| PathBuf::from("reference/mesen.wasm"));
