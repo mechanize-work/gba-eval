@@ -161,6 +161,10 @@ fn main() -> Result<()> {
         .with_context(|| format!("loading corpus from {corpus_dir:?}"))?;
     eprintln!("corpus: {} testcases\n", corpus.testcases.len());
 
+    for group in unassigned_subsystems(&config, &corpus.testcases) {
+        eprintln!("warning: {group} has positive weight but no assigned testcases and will score 0");
+    }
+
     let mut summary = Summary::new(candidate_label.clone(), &candidate_bytes);
 
     // Collect results per section → subsystem → [scores]
@@ -327,6 +331,29 @@ fn main() -> Result<()> {
     )?;
 
     Ok(())
+}
+
+// Check the manifest before grading. A candidate failure cannot change
+// which groups have assigned testcases.
+fn unassigned_subsystems(config: &GraderConfig, cases: &[TestCase]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for section in ["procedural", "replay", "audio"] {
+        if config.section_weights.get(section).copied().unwrap_or(0.0) <= 0.0 {
+            continue;
+        }
+        let Some(weights) = config.subsystem_weights.get(section) else { continue };
+        for (sub, &weight) in weights {
+            let assigned = cases.iter().any(|tc| match section {
+                "audio" => tc.audio_subsystem.as_deref() == Some(sub.as_str()),
+                _ => tc.section == section && tc.subsystem == *sub,
+            });
+            if weight > 0.0 && !assigned {
+                missing.push(format!("{section}.{sub}"));
+            }
+        }
+    }
+    missing.sort();
+    missing
 }
 
 /// Per-testcase output from the parallel grading pass. `video == None`
@@ -619,4 +646,35 @@ fn precompute_cache(
         bail!("{errors} testcases failed during precompute");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_only_unassigned_groups_with_positive_weight() -> Result<()> {
+        let mut config: GraderConfig = serde_yaml::from_str(
+            r#"
+            section_weights: {procedural: 0.2, replay: 0.6, audio: 0.2}
+            subsystem_weights:
+              procedural: {cpu: 1.0, timer: 0.0}
+              replay: {gameplay: 1.0}
+              audio: {psg: 0.5, game_audio: 0.5}
+            "#,
+        )?;
+        let case: TestCase = serde_json::from_str(
+            r#"{"id":"a","section":"replay","subsystem":"gameplay",
+                "audio_subsystem":"psg","rom_sha256":"x","rom_name":"a","frames":1}"#,
+        )?;
+        let cases = [case];
+        assert_eq!(
+            unassigned_subsystems(&config, &cases),
+            ["audio.game_audio", "procedural.cpu"]
+        );
+
+        config.section_weights.insert("audio".into(), 0.0);
+        assert_eq!(unassigned_subsystems(&config, &cases), ["procedural.cpu"]);
+        Ok(())
+    }
 }
