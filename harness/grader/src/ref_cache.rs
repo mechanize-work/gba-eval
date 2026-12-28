@@ -27,9 +27,9 @@
 //! # Hash-based invalidation
 //!
 //! Every cache file records the sha256 of the reference wasm, the ROM,
-//! and the replay file. On load the consumer verifies all three match;
-//! any mismatch falls back to live Mesen execution so results stay
-//! correct when the corpus or Mesen change.
+//! and the replay file. Grading also checks the frame count, since
+//! changing only the duration in the manifest leaves all three hashes
+//! unchanged.
 
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
@@ -97,7 +97,7 @@ pub fn cache_path_for(corpus_dir: &Path, testcase_id: &str) -> PathBuf {
 }
 
 /// Ensure the cache at `path` is current for `(ref_wasm_sha256,
-/// rom_sha256, replay_sha256)`. If so, no-op. Otherwise runs
+/// rom_sha256, replay_sha256, frame_count)`. If so, no-op. Otherwise runs
 /// `make_reference` to obtain a fresh Mesen Reference, plays the
 /// replay through it, and writes the cache.
 ///
@@ -119,8 +119,10 @@ pub fn ensure_written<F>(
 where
     F: FnOnce() -> Result<Box<dyn Reference>>,
 {
-    if let Ok(Some(_)) = load(path, ref_wasm_sha256, rom_sha256, replay_sha256) {
-        return Ok(CacheStatus::AlreadyCurrent);
+    if let Ok(Some(cached)) = load(path, ref_wasm_sha256, rom_sha256, replay_sha256) {
+        if cached.frame_count() == frame_count {
+            return Ok(CacheStatus::AlreadyCurrent);
+        }
     }
     let mut reference = make_reference()?;
     write(
@@ -294,6 +296,10 @@ pub struct CachedReference {
 }
 
 impl CachedReference {
+    pub fn frame_count(&self) -> u32 {
+        self.cache.frame_count
+    }
+
     fn new(cache: ReferenceCache) -> Self {
         Self {
             cache,
@@ -505,3 +511,43 @@ pub fn cache_size_summary(corpus_dir: &Path) -> Result<String> {
     Ok(format!("{count} cache files, {:.1} MB on disk", total_bytes as f64 / 1024.0 / 1024.0))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Blank;
+
+    impl Reference for Blank {
+        fn name(&self) -> &str { "blank" }
+        fn run_frame(&mut self) {}
+        fn set_keys(&mut self, _: u16) {}
+        fn framebuffer(&self) -> &[u32; GBA_PIXELS] { &[0; GBA_PIXELS] }
+    }
+
+    #[test]
+    fn changing_only_frame_count_invalidates_cache() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "gba-frame-count-{}-{}.refcache",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let replay = lockstep::InputReplay::new();
+        let ensure = |frames| {
+            ensure_written(&path, &replay, frames, "ref", "rom", "replay", || {
+                Ok(Box::new(Blank))
+            })
+        };
+
+        assert_eq!(ensure(1)?, CacheStatus::Wrote);
+        assert_eq!(ensure(1)?, CacheStatus::AlreadyCurrent);
+        assert_eq!(ensure(3)?, CacheStatus::Wrote);
+        assert_eq!(load_audio_unchecked(&path)?.frame_count, 3);
+        assert_eq!(ensure(3)?, CacheStatus::AlreadyCurrent);
+        assert_eq!(ensure(1)?, CacheStatus::Wrote);
+        assert_eq!(load_audio_unchecked(&path)?.frame_count, 1);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+}
