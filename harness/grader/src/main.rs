@@ -169,6 +169,9 @@ fn main() -> Result<()> {
     let mut video_scores: HashMap<String, HashMap<String, Vec<f64>>> = HashMap::new();
     let mut audio_scores: HashMap<String, Vec<f64>> = HashMap::new();
 
+    std::fs::create_dir_all(&out_dir)
+        .with_context(|| format!("creating output directory {out_dir:?}"))?;
+
     // ═══════════════════════════════════════════════════════════════════
     // Run all testcases through lockstep (in parallel via rayon)
     // ═══════════════════════════════════════════════════════════════════
