@@ -415,6 +415,13 @@ fn grade_testcase(
     let cached = ref_cache::load(&cache_path, ref_wasm_sha, &tc.rom_sha256, &replay_sha)
         .with_context(|| format!("load refcache for {}", tc.id))?
         .with_context(|| format!("refcache for {} still missing after ensure_written", tc.id))?;
+    // A failed refresh can leave the old recording in place.
+    if cached.frame_count() != tc.frames {
+        bail!(
+            "refcache for {} has {} frames, expected {}",
+            tc.id, cached.frame_count(), tc.frames
+        );
+    }
     let mut reference: Box<dyn Reference> = Box::new(cached);
 
     // Each worker owns its own candidate Store — a trap here only
